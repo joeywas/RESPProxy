@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"errors"
@@ -219,12 +220,20 @@ func parseClusterSlots(reply *respValue, seed string) ([16384]string, []string, 
 		address := net.JoinHostPort(host, strconv.FormatInt(port, 10))
 		nodeSet[address] = struct{}{}
 		for slot := start; slot <= end; slot++ {
+			if slots[slot] != "" {
+				return slots, nil, fmt.Errorf("overlapping slot assignment at slot %d", slot)
+			}
 			slots[slot] = address
 			assigned++
 		}
 	}
 	if assigned == 0 {
 		return slots, nil, errors.New("Redis Cluster reported no assigned slots")
+	}
+	for slot, address := range slots {
+		if address == "" {
+			return slots, nil, fmt.Errorf("Redis Cluster reported no owner for slot %d", slot)
+		}
 	}
 	nodes := make([]string, 0, len(nodeSet))
 	for node := range nodeSet {
@@ -321,45 +330,80 @@ func (p *proxy) execute(session *clientSession, args []string, slot int, hasKey 
 	if err != nil {
 		return nil, err
 	}
+	candidates := p.nodeCandidates(address)
 	asking := false
 	for redirects := 0; redirects <= 5; redirects++ {
-		backend, err := session.backend(p, address)
-		if err != nil {
-			return nil, err
-		}
-		if asking {
-			ack, askErr := backend.execute([]string{"ASKING"}, p.config.redisTimeout)
-			if askErr != nil {
+		var lastErr error
+		for _, candidate := range candidates {
+			address = candidate
+			backend, backendErr := session.backend(p, address)
+			if backendErr != nil {
+				lastErr = backendErr
+				continue
+			}
+			if asking {
+				ack, askErr := backend.execute([]string{"ASKING"}, p.config.redisTimeout)
+				if askErr != nil {
+					session.dropBackend(address)
+					lastErr = askErr
+					continue
+				}
+				if ack.kind == '-' {
+					return ack.raw, nil
+				}
+			}
+			reply, executeErr := backend.execute(args, p.config.redisTimeout)
+			if executeErr != nil {
 				session.dropBackend(address)
-				return nil, askErr
+				lastErr = executeErr
+				continue
 			}
-			if ack.kind == '-' {
-				return ack.raw, nil
+			if reply.kind != '-' {
+				return reply.raw, nil
 			}
+			redirectSlot, redirectAddress, redirectErr := parseRedirectSlot(reply.bytes)
+			if redirectErr != nil {
+				return reply.raw, nil
+			}
+			if strings.HasPrefix(string(reply.bytes), "MOVED ") {
+				_ = p.refreshTopology()
+				p.setSlot(redirectSlot, redirectAddress)
+				candidates = p.nodeCandidates(redirectAddress)
+				asking = false
+			} else {
+				candidates = []string{redirectAddress}
+				asking = true
+			}
+			lastErr = nil
+			break
 		}
-		reply, err := backend.execute(args, p.config.redisTimeout)
-		if err != nil {
-			session.dropBackend(address)
-			return nil, err
+		if lastErr != nil {
+			return nil, lastErr
 		}
-		if reply.kind != '-' {
-			return reply.raw, nil
-		}
-		redirectAddress, redirectErr := parseRedirect(reply.bytes)
-		if redirectErr != nil {
-			return reply.raw, nil
-		}
-		if strings.HasPrefix(string(reply.bytes), "MOVED ") {
-			_ = p.refreshTopology()
-			p.setSlot(slot, redirectAddress)
-			address = redirectAddress
-			asking = false
-		} else {
-			address = redirectAddress
-			asking = true
+		if asking || (redirects < 5 && len(candidates) > 0) {
+			continue
 		}
 	}
 	return nil, errors.New("too many Redis Cluster redirections")
+}
+
+func (p *proxy) nodeCandidates(address string) []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	candidates := make([]string, 0, len(p.nodes)+1)
+	seen := make(map[string]struct{})
+	if address != "" {
+		candidates = append(candidates, address)
+		seen[address] = struct{}{}
+	}
+	for _, node := range p.nodes {
+		if _, exists := seen[node]; exists {
+			continue
+		}
+		candidates = append(candidates, node)
+		seen[node] = struct{}{}
+	}
+	return candidates
 }
 
 func (p *proxy) setSlot(slot int, address string) {
@@ -390,6 +434,25 @@ func parseRedirect(message []byte) (string, error) {
 		return "", fmt.Errorf("invalid redirect address: %w", err)
 	}
 	return fields[2], nil
+}
+
+func parseRedirectSlot(message []byte) (int, string, error) {
+	fields := strings.Fields(string(message))
+	if len(fields) != 3 || (fields[0] != "MOVED" && fields[0] != "ASK") {
+		return 0, "", errors.New("not a Redis Cluster redirection")
+	}
+	redirectAddress := fields[2]
+	if _, _, err := net.SplitHostPort(redirectAddress); err != nil {
+		return 0, "", fmt.Errorf("invalid redirect address: %w", err)
+	}
+	redirectSlot, err := strconv.Atoi(fields[1])
+	if err != nil || redirectSlot < 0 || redirectSlot >= 16384 {
+		return 0, "", errors.New("invalid redirection slot")
+	}
+	if fields[0] == "ASK" {
+		return redirectSlot, redirectAddress, nil
+	}
+	return redirectSlot, redirectAddress, nil
 }
 
 func (s *clientSession) backend(p *proxy, address string) (*backendConn, error) {
@@ -462,7 +525,7 @@ func (p *proxy) serveClient(conn net.Conn) {
 		started := time.Now()
 		reply, closeClient, handled := p.localCommand(session, args)
 		if handled {
-			if err := writeAll(conn, reply); err != nil || closeClient {
+			if err := writeClientReply(conn, reply, p.config.clientIdleTimeout); err != nil || closeClient {
 				return
 			}
 			if p.config.debug && isSuccessfulReply(reply) {
@@ -473,14 +536,14 @@ func (p *proxy) serveClient(conn net.Conn) {
 			continue
 		}
 		if !session.authenticated {
-			if err := writeAll(conn, []byte("-NOAUTH Authentication required.\r\n")); err != nil {
+			if err := writeClientReply(conn, []byte("-NOAUTH Authentication required.\r\n"), p.config.clientIdleTimeout); err != nil {
 				return
 			}
 			continue
 		}
 		slot, hasKey, err := commandSlot(args)
 		if err != nil {
-			if writeErr := writeAll(conn, errorReply(err.Error())); writeErr != nil {
+			if writeErr := writeClientReply(conn, errorReply(err.Error()), p.config.clientIdleTimeout); writeErr != nil {
 				return
 			}
 			continue
@@ -494,10 +557,20 @@ func (p *proxy) serveClient(conn net.Conn) {
 				log.Printf("debug console output failed: %v", err)
 			}
 		}
-		if err := writeAll(conn, reply); err != nil {
+		if err := writeClientReply(conn, reply, p.config.clientIdleTimeout); err != nil {
 			return
 		}
 	}
+}
+
+func writeClientReply(conn net.Conn, reply []byte, timeout time.Duration) error {
+	if timeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		defer conn.SetWriteDeadline(time.Time{})
+	}
+	return writeAll(conn, reply)
 }
 
 func isSuccessfulReply(reply []byte) bool {
@@ -521,6 +594,9 @@ func isClientDisconnect(err error) bool {
 
 func (p *proxy) localCommand(session *clientSession, args []string) ([]byte, bool, bool) {
 	command := strings.ToUpper(args[0])
+	if !session.authenticated && command != "AUTH" && command != "QUIT" {
+		return []byte("-NOAUTH Authentication required.\r\n"), false, true
+	}
 	switch command {
 	case "AUTH":
 		if len(args) != 2 && len(args) != 3 {
@@ -540,8 +616,12 @@ func (p *proxy) localCommand(session *clientSession, args []string) ([]byte, boo
 		if expectedUsername == "" {
 			expectedUsername = "default"
 		}
-		if subtle.ConstantTimeCompare([]byte(username), []byte(expectedUsername)) == 1 &&
-			subtle.ConstantTimeCompare([]byte(password), []byte(p.config.proxyPassword)) == 1 {
+		usernameHash := sha256.Sum256([]byte(username))
+		expectedUsernameHash := sha256.Sum256([]byte(expectedUsername))
+		passwordHash := sha256.Sum256([]byte(password))
+		expectedPasswordHash := sha256.Sum256([]byte(p.config.proxyPassword))
+		if subtle.ConstantTimeCompare(usernameHash[:], expectedUsernameHash[:]) == 1 &&
+			subtle.ConstantTimeCompare(passwordHash[:], expectedPasswordHash[:]) == 1 {
 			session.authenticated = true
 			return []byte("+OK\r\n"), false, true
 		}

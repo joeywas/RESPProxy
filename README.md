@@ -45,6 +45,7 @@ To print one console line for each successful command, start RESPProxy interacti
 Debug output includes the command name and elapsed time only; it does not print keys, arguments, session values, or credentials. This switch is for interactive console runs and is not available with Windows service management commands. Services continue to write their operational logs to Windows Event Viewer.
 
 The proxy loads its slot map using `CLUSTER SLOTS` at startup and follows `MOVED` and `ASK` redirects. Every node address advertised by the cluster must be reachable from the proxy.
+The startup topology is accepted only when every slot has exactly one owner and no slot ranges overlap. Client commands that require proxy authentication are rejected before local or backend handling unless they are `AUTH` or `QUIT`.
 
 ## Supported commands
 
