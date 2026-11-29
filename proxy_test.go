@@ -156,6 +156,49 @@ func TestWriteDebugOperationDoesNotIncludeCommandArguments(t *testing.T) {
 	}
 }
 
+func TestLocalCommandsRequireProxyAuthentication(t *testing.T) {
+	p := &proxy{config: config{proxyPassword: "secret", proxyUsername: "default"}}
+	session := &clientSession{}
+
+	reply, closeClient, handled := p.localCommand(session, []string{"SELECT", "0"})
+	if !handled || closeClient || !bytes.HasPrefix(reply, []byte("-NOAUTH ")) {
+		t.Fatalf("unauthenticated SELECT = (%q, %t, %t), want NOAUTH", reply, closeClient, handled)
+	}
+	reply, closeClient, handled = p.localCommand(session, []string{"QUIT"})
+	if !handled || !closeClient || !bytes.Equal(reply, []byte("+OK\r\n")) {
+		t.Fatalf("unauthenticated QUIT = (%q, %t, %t)", reply, closeClient, handled)
+	}
+	reply, closeClient, handled = p.localCommand(session, []string{"AUTH", "secret"})
+	if !handled || closeClient || !bytes.Equal(reply, []byte("+OK\r\n")) || !session.authenticated {
+		t.Fatalf("AUTH with proxy password = (%q, %t, %t, authenticated=%t)",
+			reply, closeClient, handled, session.authenticated)
+	}
+
+	reply, closeClient, handled = p.localCommand(session, []string{"SELECT", "0"})
+	if !handled || closeClient || !bytes.Equal(reply, []byte("+OK\r\n")) {
+		t.Fatalf("authenticated SELECT = (%q, %t, %t)", reply, closeClient, handled)
+	}
+}
+
+func TestWriteClientReplyHasWriteTimeout(t *testing.T) {
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- writeClientReply(server, bytes.Repeat([]byte("x"), 1<<20), 25*time.Millisecond)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("writeClientReply() succeeded with an unread peer")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("writeClientReply() did not honor the write timeout")
+	}
+}
+
 func TestIsClientDisconnect(t *testing.T) {
 	tests := []struct {
 		name string
@@ -237,5 +280,55 @@ func TestListenerStopsAndClosesClients(t *testing.T) {
 	_ = client.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := client.Read(make([]byte, 1)); err == nil {
 		t.Fatal("client connection remained open after listener shutdown")
+	}
+}
+
+func TestParseClusterSlotsRequiresCompleteNonOverlappingTopology(t *testing.T) {
+	master := &respValue{kind: '*', items: []*respValue{
+		{kind: '$', bytes: []byte("redis-a")},
+		{kind: ':', num: 6379},
+	}}
+	full := &respValue{kind: '*', items: []*respValue{
+		{kind: '*', items: []*respValue{
+			{kind: ':', num: 0},
+			{kind: ':', num: 16383},
+			master,
+		}},
+	}}
+	if _, _, err := parseClusterSlots(full, "seed:6379"); err != nil {
+		t.Fatalf("complete topology rejected: %v", err)
+	}
+
+	partial := &respValue{kind: '*', items: []*respValue{
+		{kind: '*', items: []*respValue{
+			{kind: ':', num: 0},
+			{kind: ':', num: 16382},
+			master,
+		}},
+	}}
+	if _, _, err := parseClusterSlots(partial, "seed:6379"); err == nil {
+		t.Fatal("partial slot topology was accepted")
+	}
+
+	overlap := &respValue{kind: '*', items: []*respValue{
+		{kind: '*', items: []*respValue{{kind: ':', num: 0}, {kind: ':', num: 100}, master}},
+		{kind: '*', items: []*respValue{{kind: ':', num: 100}, {kind: ':', num: 16383}, master}},
+	}}
+	if _, _, err := parseClusterSlots(overlap, "seed:6379"); err == nil {
+		t.Fatal("overlapping slot topology was accepted")
+	}
+}
+
+func TestParseRedirectSlot(t *testing.T) {
+	slot, address, err := parseRedirectSlot([]byte("MOVED 1234 redis-b:6380"))
+	if err != nil || slot != 1234 || address != "redis-b:6380" {
+		t.Fatalf("parseRedirectSlot(MOVED) = (%d, %q, %v)", slot, address, err)
+	}
+	slot, address, err = parseRedirectSlot([]byte("ASK 1234 redis-b:6380"))
+	if err != nil || slot != 1234 || address != "redis-b:6380" {
+		t.Fatalf("parseRedirectSlot(ASK) = (%d, %q, %v)", slot, address, err)
+	}
+	if _, _, err := parseRedirectSlot([]byte("MOVED nope redis-b:6380")); err == nil {
+		t.Fatal("MOVED with a non-numeric slot was accepted")
 	}
 }
